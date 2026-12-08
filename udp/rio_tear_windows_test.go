@@ -51,10 +51,11 @@ func makePayload(kind byte, seq uint32, length int) []byte {
 	return b
 }
 
-// consistent: could (n, epPort, buf) be one untorn datagram from epPort?
-func consistent(n int, epPort uint16, legitPort, floodPort uint16, buf []byte) bool {
+// dataConsistent reports the sender the payload itself claims (by pattern)
+// and whether the payload is one intact datagram from that sender.
+func dataConsistent(n int, legitPort, floodPort uint16, buf []byte) (uint16, bool) {
 	if n < 16 {
-		return false
+		return 0, false
 	}
 	var wantPort uint16
 	var fill byte
@@ -64,19 +65,22 @@ func consistent(n int, epPort uint16, legitPort, floodPort uint16, buf []byte) b
 	case 'F':
 		wantPort, fill = floodPort, 0xAA
 	default:
-		return false
-	}
-	if epPort != wantPort {
-		return false // addr/data pairing torn
+		return 0, false
 	}
 	for i := 5; i < n-4; i++ {
 		if buf[i] != fill {
-			return false // bytes from two datagrams
+			return wantPort, false // bytes from two datagrams
 		}
 	}
 	crc := crc32.ChecksumIEEE(buf[:n-4])
 	stored := uint32(buf[n-4]) | uint32(buf[n-3])<<8 | uint32(buf[n-2])<<16 | uint32(buf[n-1])<<24
-	return crc == stored
+	return wantPort, crc == stored
+}
+
+// consistent: could (n, epPort, buf) be one untorn datagram from epPort?
+func consistent(n int, epPort uint16, legitPort, floodPort uint16, buf []byte) bool {
+	sender, dataOK := dataConsistent(n, legitPort, floodPort, buf)
+	return dataOK && epPort == sender
 }
 
 func epPortOf(rua windows.RawSockaddrInet6) uint16 {
@@ -151,6 +155,9 @@ type armStats struct {
 	legitOK    int
 	floodOK    int
 	torn       int
+	tornDataOKAddrBad int // payload intact, source addr from other sender (roaming-shaped)
+	tornDataBadAddrOK int // payload torn, addr matches payload head sender
+	tornBothBad       int
 	recvErrors int
 	examples   []string
 }
@@ -256,8 +263,17 @@ func runArm(t *testing.T, name string, fixed, flood bool, dur, prefill, recvDela
 			}
 		} else {
 			stats.torn++
-			if len(stats.examples) < 5 && n >= 16 {
-				stats.examples = append(stats.examples, fmt.Sprintf("n=%d epPort=%d head=%q crcBad=true", n, ep, buf[:8]))
+			sender, dataOK := dataConsistent(n, legitPort, floodPort, buf)
+			switch {
+			case dataOK && ep != sender:
+				stats.tornDataOKAddrBad++
+			case !dataOK && ep == sender:
+				stats.tornDataBadAddrOK++
+			default:
+				stats.tornBothBad++
+			}
+			if len(stats.examples) < 8 && n >= 16 {
+				stats.examples = append(stats.examples, fmt.Sprintf("n=%d epPort=%d payloadSender=%d dataOK=%v head=%q", n, ep, sender, dataOK, buf[:8]))
 			}
 		}
 	}
@@ -267,8 +283,8 @@ func runArm(t *testing.T, name string, fixed, flood bool, dur, prefill, recvDela
 	if stats.total > 0 {
 		rate = 100 * float64(stats.torn) / float64(stats.total)
 	}
-	fmt.Printf("RESULT arm=%s fixed=%v flood=%v dur=%s prefill=%s recvDelay=%s total=%d legitOK=%d floodOK=%d torn=%d tornPct=%.4f recvErr=%d legitPort=%d floodPort=%d examples=%q\n",
-		name, fixed, flood, dur, prefill, recvDelay, stats.total, stats.legitOK, stats.floodOK, stats.torn, rate, stats.recvErrors, legitPort, floodPort, stats.examples)
+	fmt.Printf("RESULT arm=%s fixed=%v flood=%v dur=%s prefill=%s recvDelay=%s total=%d legitOK=%d floodOK=%d torn=%d tornPct=%.4f tornDataOKAddrBad=%d tornDataBadAddrOK=%d tornBothBad=%d recvErr=%d legitPort=%d floodPort=%d examples=%q\n",
+		name, fixed, flood, dur, prefill, recvDelay, stats.total, stats.legitOK, stats.floodOK, stats.torn, rate, stats.tornDataOKAddrBad, stats.tornDataBadAddrOK, stats.tornBothBad, stats.recvErrors, legitPort, floodPort, stats.examples)
 	return stats
 }
 
