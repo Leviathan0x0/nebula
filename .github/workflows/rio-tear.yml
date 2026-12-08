@@ -1,0 +1,31 @@
+name: rio-tear-poc
+on:
+  workflow_dispatch:
+jobs:
+  tear:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: versions
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          go version
+          systeminfo | grep -iE "^OS Name|^OS Version" || true
+      - name: run tear test
+        shell: bash
+        env:
+          RIOTEAR_SECONDS: "10"
+        run: |
+          go test ./udp/ -run TestRIOTear -v -count=1 -timeout 20m 2>&1 | tee rio-tear.log
+          echo "---- RESULT LINES ----"
+          grep -E "RESULT|RIOTEAR" rio-tear.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rio-tear-log
+          path: rio-tear.log
