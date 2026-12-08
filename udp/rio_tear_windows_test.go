@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -154,7 +155,7 @@ type armStats struct {
 	examples   []string
 }
 
-func runArm(t *testing.T, name string, fixed, flood bool, dur time.Duration) armStats {
+func runArm(t *testing.T, name string, fixed, flood bool, dur, prefill, recvDelay time.Duration) armStats {
 	t.Helper()
 	stats := armStats{arm: name, fixed: fixed, flood: flood}
 	l := slog.New(slog.DiscardHandler)
@@ -214,6 +215,12 @@ func runArm(t *testing.T, name string, fixed, flood bool, dur time.Duration) arm
 		wg.Add(1)
 		go send(floodConn, 'F', 256, 0)
 	}
+	if prefill > 0 {
+		// Let flood completions accumulate in the CQ (pending drains toward 0)
+		// before the receiver starts, as happens when downstream Nebula
+		// processing (decrypt/firewall/TUN write) lags the kernel.
+		time.Sleep(prefill)
+	}
 	buf := make([]byte, MTU)
 	deadline := time.Now().Add(dur)
 	for time.Now().Before(deadline) {
@@ -233,6 +240,13 @@ func runArm(t *testing.T, name string, fixed, flood bool, dur time.Duration) arm
 			continue
 		}
 		stats.total++
+		if recvDelay > 0 {
+			// Simulate downstream per-packet processing between receive() calls.
+			end := time.Now().Add(recvDelay)
+			for time.Now().Before(end) {
+				runtime.Gosched()
+			}
+		}
 		ep := epPortOf(rua)
 		if consistent(n, ep, legitPort, floodPort, buf) {
 			if ep == legitPort {
@@ -253,8 +267,8 @@ func runArm(t *testing.T, name string, fixed, flood bool, dur time.Duration) arm
 	if stats.total > 0 {
 		rate = 100 * float64(stats.torn) / float64(stats.total)
 	}
-	fmt.Printf("RESULT arm=%s fixed=%v flood=%v dur=%s total=%d legitOK=%d floodOK=%d torn=%d tornPct=%.4f recvErr=%d legitPort=%d floodPort=%d examples=%q\n",
-		name, fixed, flood, dur, stats.total, stats.legitOK, stats.floodOK, stats.torn, rate, stats.recvErrors, legitPort, floodPort, stats.examples)
+	fmt.Printf("RESULT arm=%s fixed=%v flood=%v dur=%s prefill=%s recvDelay=%s total=%d legitOK=%d floodOK=%d torn=%d tornPct=%.4f recvErr=%d legitPort=%d floodPort=%d examples=%q\n",
+		name, fixed, flood, dur, prefill, recvDelay, stats.total, stats.legitOK, stats.floodOK, stats.torn, rate, stats.recvErrors, legitPort, floodPort, stats.examples)
 	return stats
 }
 
@@ -266,11 +280,12 @@ func TestRIOTear(t *testing.T) {
 		}
 	}
 	fmt.Printf("RIOTEAR START secondsPerFloodArm=%d\n", secs)
-	neg := runArm(t, "neg-control-noflood-vuln-order", false, false, 3*time.Second)
-	exp := runArm(t, "exploit-flood-vuln-order", false, true, time.Duration(secs)*time.Second)
-	fix := runArm(t, "fixed-order-flood", true, true, time.Duration(secs)*time.Second)
-	fmt.Printf("RIOTEAR SUMMARY negTorn=%d/%d exploitTorn=%d/%d fixedTorn=%d/%d\n",
-		neg.torn, neg.total, exp.torn, exp.total, fix.torn, fix.total)
+	neg := runArm(t, "neg-control-noflood-vuln-order", false, false, 3*time.Second, 0, 0)
+	exp := runArm(t, "exploit-flood-vuln-order", false, true, time.Duration(secs)*time.Second, 0, 0)
+	slow := runArm(t, "exploit-flood-slowrecv-vuln-order", false, true, 20*time.Second, 1*time.Second, 20*time.Microsecond)
+	fix := runArm(t, "fixed-order-flood-slowrecv", true, true, 20*time.Second, 1*time.Second, 20*time.Microsecond)
+	fmt.Printf("RIOTEAR SUMMARY negTorn=%d/%d exploitTorn=%d/%d slowTorn=%d/%d fixedTorn=%d/%d\n",
+		neg.torn, neg.total, exp.torn, exp.total, slow.torn, slow.total, fix.torn, fix.total)
 	if exp.total == 0 {
 		t.Fatalf("exploit arm received nothing (RIO listener not functional on this host?)")
 	}
